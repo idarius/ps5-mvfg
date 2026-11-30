@@ -609,6 +609,12 @@ int main(void) {
     return 0;
 #else
     watch_registrations(pid, base, "before the module load");
+    if (rd(pid, base + VA_REG_DATA, &rs, sizeof(rs)) != 0 || !rs.expanded) {
+        out("the game re-registered its display buffers without ours (registrations %lu): frame generation cannot "
+            "show its frames. Close the game and send this again.\nps5-fg: done\n",
+            (unsigned long)rs.seen_calls);
+        return 1;
+    }
     const int r = m3b3c_main();
     watch_registrations(pid, base, "during the module load");
     /* the loader's verdict, in words (its own lines above are marked "module:") */

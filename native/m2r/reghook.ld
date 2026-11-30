@@ -7,7 +7,7 @@ SECTIONS
     .text : {
         KEEP(*(.text.entry))
         *(.text .text.*)
-        . = 0xC80;
+        . = 0xCA0;
         KEEP(*(.hook2text))
     }
     /DISCARD/ : { *(.data*) *(.bss*) *(.comment) *(.note*) *(.eh_frame*) *(.debug*) *(.llvm*) }

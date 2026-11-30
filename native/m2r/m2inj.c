@@ -41,7 +41,8 @@
  * frame loop needs 4, so a working low count means the limit, not a usable config). Capped at 6 by
  * the reghook blob and by the shared struct's arrays. */
 /* NBUF / MOD_MEM_TYPE / REGHOOK_ALLOC: -D overrides of the firmware row (fw_profiles.h), for diagnostic builds */
-static const struct fw_profile *g_fw; /* picked in main() */
+static const struct fw_profile *g_fw;     /* picked in main(); on 13.60 re-picked at the hook (fw_pick_for_game) */
+static const struct fw_profile *g_fw_row; /* the firmware's row in FW_PROFILES (main) */
 static unsigned g_nbuf(void) {
 #ifdef NBUF
     return NBUF;
@@ -49,6 +50,11 @@ static unsigned g_nbuf(void) {
     return g_fw ? g_fw->nbuf : 4;
 #endif
 }
+/* direct-memory type of our display buffers: 12 (display type), the proven recipe. (On 13.60 type 1 blacked the
+ * screen just like 12 did with the old placement: the cause was where they sat, reghook.c.) */
+#ifndef BUF_MEM_TYPE
+#define BUF_MEM_TYPE 12
+#endif
 #define POLL_MS 30
 #define WAIT_LAUNCH_S 120
 /* how long main() watches for the launch: WAIT_LAUNCH_S, or < 0 = no limit (the one payload sets that when the
@@ -206,6 +212,35 @@ static int rd(pid_t pid, uintptr_t addr, void *dst, size_t n) {
     memset(dst, 0, n);
     return mdbg_copyout(pid, (intptr_t)addr, dst, n);
 }
+/* 13.60 has two memory recipes for the same firmware: the row in FW_PROFILES (a Pro with the 5.xx+ backport) and
+ * FW_1360_NATIVE (a Pro with the game's own eboot: TileHeap shrink + top placement). Which one is decided per launch,
+ * from the SDK version in the eboot's process param - the mark of a backport, which lowers it - read at the hook,
+ * before any write. Anything else (a read error, another value) keeps the row. A base PS5 build
+ * (SF_POOL_BYTES=0) keeps the row too: its 13.60 recipe is the row plus the GPU memory patch. */
+static void fw_pick_for_game(pid_t pid, uintptr_t base) {
+    static pid_t logged = 0;
+    g_fw = g_fw_row;
+    if (!g_fw_row || g_fw_row->fw != 0x13600000u)
+        return;
+    uint64_t sdk = 0;
+    const int ok = rd(pid, base + FW_SDK_VA, &sdk, 8) == 0;
+#if defined(M3B3C_SF_POOL_BYTES) && M3B3C_SF_POOL_BYTES == 0
+    const int pro_build = 0;
+#else
+    const int pro_build = 1;
+#endif
+    g_fw = fw_profile_for_game(g_fw_row, ok, sdk, pro_build);
+    if (logged != pid) {
+        logged = pid;
+        out("game eboot: SDK version %s%016lx (%s) -> profile %s\n", ok ? "" : "UNREADABLE ", (unsigned long)sdk,
+            !ok                    ? "kept the firmware's row"
+            : sdk != FW_SDK_STOCK  ? "a backport"
+            : pro_build            ? "the game's own"
+                                   : "the game's own, base PS5 build",
+            g_fw->name);
+    }
+}
+
 static int wr(pid_t pid, uintptr_t addr, const void *src, size_t n) {
     uint8_t tmp[16];
     if (n <= sizeof(tmp)) {
@@ -254,8 +289,9 @@ static uintptr_t lib_sym(pid_t pid, const char *const *libs, int nlibs, const ch
 }
 
 #ifdef M2INJ_VERIFY
-/* the one payload (native/one) defines this: 1 = the game's code is the build these addresses are for */
-int M2INJ_VERIFY(int pid, uintptr_t base);
+/* the one payload (native/one) defines this: 1 = the game's code is the build these addresses are for. `native` =
+ * the firmware's row places our memory early (want_mod_region): the TileHeap must then be shrunk to make room */
+int M2INJ_VERIFY(int pid, uintptr_t base, int native);
 #endif
 #ifdef M2INJ_PATCH
 /* the one payload (native/one/patches.inc) defines this: apply the game patches switched on, once per new game process
@@ -301,8 +337,9 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
         g_why = "RegisterBuffers2 is not linked yet (normal for the first moments of a launch)";
         return 0; /* GOT not linked yet */
     }
+    fw_pick_for_game(pid, base);
 #ifdef M2INJ_VERIFY
-    if (!M2INJ_VERIFY((int)pid, base))
+    if (!M2INJ_VERIFY((int)pid, base, (int)g_fw->want_mod_region))
         return -1;
 #endif
 
@@ -363,17 +400,31 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
     s.want_expand = 1;
     s.nbuf = g_nbuf();
     s.buf_bytes = BUF_BYTES;
+    s.buf_mem_type = BUF_MEM_TYPE;
 #ifdef MIRROR_REC
     s.mirror_rec = 1; /* our appended record copies the game's buffer-0 record fields (13.00 diag) */
 #endif
-    /* 13.00: the SetFlip hook (threadblob a_sf, the game's flip thread) allocates the module region +
-     * pool LATE, where it works and doesn't starve the game. So the reghook allocates NOTHING here
-     * (an early direct alloc black-screens, and a big one crashes the game). -DREGHOOK_ALLOC=1 re-enables
-     * the old early pre-alloc. */
+    /* 13.00 / 11.60: the SetFlip hook (threadblob a_sf, the game's flip thread) or hook2 allocates the module
+     * region + pool LATE, where it works under the backport shim; the reghook allocates only the buffers there.
+     * 13.60 (native, want_mod_region): the reghook stacks buffers, module region and driver pool at the top of
+     * direct memory at registration (reghook.c, only when they stay clear of the game's run, i.e. with the
+     * TileHeap shrunk) - late, the game has taken everything and a first-fit allocation anywhere in its run
+     * black-screens or crashes it. There hook2 is not armed at all (got2 = 0). -DREGHOOK_ALLOC=1 forces the
+     * early placement. */
     s.want_mod_region = g_fw->want_mod_region;
 #ifdef REGHOOK_ALLOC
     s.want_mod_region = 1;
 #endif
+    if (s.want_mod_region)
+        s.got2 = 0;
+    /* the TileHeap size the game will ask for (native placement only: reghook.c reserves its run): the live
+     * immediate of its allocation call (eboot 0x85443a2, movabs rdx, size), shrunk by the game check by now. The
+     * backport profiles keep TILEHEAP_ORIG, which hook2 matches the game's call against as before. */
+    s.tileheap_bytes = TILEHEAP_ORIG;
+    if (s.want_mod_region) {
+        (void)rd(pid, base + 0x85443a4u, &s.tileheap_bytes, 8);
+        out("TileHeap: %ld MiB\n", (long)(s.tileheap_bytes >> 20));
+    }
     /* module-region memory: DIRECT of this type (the driver needs GPU-window memory, handoff fix #1);
      * 0xFF = mmap/CPU. 12 = the proven 11.40 recipe and what PS5SX2 uses on this console for CPU-heavy
      * memory and JIT code. 2 (the 13.00-native workaround) is NOT CPU-cached here: under the backport
@@ -385,6 +436,7 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
 #else
     s.mod_mem_type = g_fw->mod_mem_type;
 #endif
+    s.pool_mem_type = MOD_POOL_TYPE;
 #ifdef NO_LATE_ALLOC
     s.late_done = 1; /* control build: hook2 only logs the game's requests, it allocates nothing of ours */
 #endif
@@ -408,7 +460,7 @@ int main(void) {
             m2inj_wait_launch_s);
     raise_rights();
     const uint32_t fw = kernel_get_fw_version();
-    g_fw = fw_profile_for(fw);
+    g_fw = g_fw_row = fw_profile_for(fw);
     char list[160] = ""; /* the rows this build has, from the table itself */
     for (size_t i = 0; i < sizeof(FW_PROFILES) / sizeof(FW_PROFILES[0]); i++)
         snprintf(list + strlen(list), sizeof(list) - strlen(list), "%s%s", i ? ", " : "", FW_PROFILES[i].name);
@@ -526,7 +578,8 @@ int main(void) {
     out("second-allocator hook: installed %lu got2 %#lx -> hook2 %#lx (fn %#llx, mprotect %#lx)\n",
         (unsigned long)s.h2_installed, (unsigned long)s.got2, (unsigned long)s.hook2_addr,
         (unsigned long long)s.fn_alloc2, (unsigned long)s.fn_mprotect);
-    out("device-memory pool (early, type %d): base %#lx bytes %#lx alloc_rc %#lx map_rc %#lx\n", MOD_POOL_TYPE,
+    out("device-memory pool (early, type %lu): base %#lx bytes %#lx alloc_rc %#lx map_rc %#lx\n",
+        (unsigned long)s.pool_mem_type,
         (unsigned long)s.pool_base, (unsigned long)s.pool_bytes, (unsigned long)(uint64_t)s.pool_alloc_rc,
         (unsigned long)(uint64_t)s.pool_map_rc);
     out("combined registration: count %lu, rc %#lx (%ld)%s%s\n", (unsigned long)s.final_count,
