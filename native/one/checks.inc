@@ -1,12 +1,19 @@
 /* checks.inc (included by ps5fg.c) - the safety checks a build for other consoles needs (HANDOFF item 57).
  *  one_verify_game: called by m2inj (M2INJ_VERIFY) the moment the game is linked, BEFORE it writes anything: the
  *    game's code must hash to the build these addresses were made for (fingerprint.h from
- *    native/tools/eboot_fingerprint.py) and the code cave must still be empty. Read-only (mdbg). It reports which
- *    of the regions differs, so a mismatch says where. ONE_DIAG (build.sh DIAG=1, item 58) downgrades a fingerprint
- *    mismatch to a WARNING and also prints the differing bytes - to learn what a tester's build differs in. It does
- *    NOT loosen the per-write guards (m2inj's stub/GOT checks, m3b3c's SetFlip check, the world-wait apply-original
- *    and cave-empty checks, mvview's apply-original check); those stay hard, so nothing is written to a wrong site.
- *    The code cave must still be empty even under ONE_DIAG (a non-empty cave = a module already resident).
+ *    native/tools/eboot_fingerprint.py) and the code cave must still be empty. It reports which of the regions
+ *    differs, so a mismatch says where. ONE_DIAG (build.sh DIAG=1, item 58) downgrades a fingerprint mismatch to a
+ *    WARNING and also prints the differing bytes - to learn what a tester's build differs in. It does NOT loosen the
+ *    per-write guards (m2inj's stub/GOT checks, m3b3c's SetFlip check, the world-wait apply-original and cave-empty
+ *    checks, mvview's apply-original check, the exact-value checks below); those stay hard, so nothing is written to
+ *    a wrong site. The code cave must still be empty even under ONE_DIAG (a non-empty cave = a module already
+ *    resident). Two code changes are then made, with the game stopped, only after every check passed (each also
+ *    accepted as already made):
+ *    - PSSR off: the PSSR availability stub returns 0 (the 13.00 backport's change) and the game's cached answer
+ *      of it is cleared (on 13.60 the game has already asked by now), so the game uses the fallback upscaler
+ *      (mode 6) whose motion vectors and depth the frame generation reads, not PSSR (mode 5);
+ *    - TileHeap shrink: every movabs immediate of its size drops by TILEHEAP_SHRINK, so the game leaves room at
+ *      the top of direct memory for the frame generation's buffers, module and GPU pool (reg_shared.h).
  *  tester_dll_ok (ONE_TESTER builds, which carry no Lossless.dll): the player's own Lossless.dll must be in
  *    /data/ps5-lsfg and be the version this was built and tested with. */
 #include "fingerprint.h"
@@ -14,8 +21,8 @@
 #include "fingerprint_bytes.h" /* raw game bytes, git-ignored (eboot_fingerprint.py); diagnostic build only */
 #endif
 
-int one_verify_game(int pid, uintptr_t base);
-int one_verify_game(int pid, uintptr_t base) {
+int one_verify_game(int pid, uintptr_t base, int native);
+int one_verify_game(int pid, uintptr_t base, int native) {
     static uint8_t buf[0x1000];
     const size_t NREG = sizeof(FP_REGIONS) / sizeof(FP_REGIONS[0]);
     uint64_t h = 0xcbf29ce484222325ull;
@@ -65,11 +72,40 @@ int one_verify_game(int pid, uintptr_t base) {
             cave_ok = buf[i] == (uint8_t)first;
     }
     const int fp_ok = h == FP_HASH && mismatch == 0;
-    out("game check: code fingerprint %016lx (expected %016lx), %d region(s) differ, code cave %s\n",
-        (unsigned long)h, (unsigned long)FP_HASH, mismatch, cave_ok ? "empty" : "NOT EMPTY");
+    uint64_t pssr = 0;
+    const int pssr_read = rd((pid_t)pid, base + FP_PSSR_VA, &pssr, 8) == 0;
+    /* the game's own PSSR stub is accepted (and turned off below, with the cached answer) only on the native 13.60
+     * profile, picked from the eboot's SDK version with the TileHeap shrink: elsewhere a live stub at this point means
+     * the answer may already be cached with nothing freed - #7's start-up crash. The launch-time pssr-off patch
+     * (patches.inc, before this check) is the way there. */
+    const int pssr_ok = pssr_read && (pssr == FP_PSSR_OFF_HEAD || (pssr == FP_PSSR_ORIG_HEAD && native));
+    if (pssr_read && pssr == FP_PSSR_ORIG_HEAD && !native)
+        out("game check: PSSR is still on in this copy. Switch PSSR off in the menu (Overlay & patches > PSSR "
+            "upscaler: OFF, i.e. /data/ps5-fg-patch-pssr-off) or with the PS Patch System, then launch again\n");
+    uint64_t pssr_flag = 0;
+    const int flag_ok = rd((pid_t)pid, base + FP_PSSR_FLAG_VA, &pssr_flag, 8) == 0 && (pssr_flag & 0xfe) == 0;
+    enum { NTH = sizeof(FP_TILEHEAP_SITES) / sizeof(FP_TILEHEAP_SITES[0]) };
+    const uint64_t th_small = (uint64_t)(TILEHEAP_ORIG - TILEHEAP_SHRINK);
+    uint64_t th[NTH];
+    /* every site the same size, the game's own or smaller (the "GPU memory -1 GiB" patch, or our own shrink) */
+    int th_ok = 1;
+    for (size_t i = 0; i < NTH; i++)
+        th_ok = th_ok && rd((pid_t)pid, base + FP_TILEHEAP_SITES[i], &th[i], 8) == 0 && th[i] == th[0] &&
+                th[i] <= (uint64_t)TILEHEAP_ORIG && th[i] >= th_small;
+    out("game check: code fingerprint %016lx (expected %016lx), %d region(s) differ, code cave %s, PSSR stub %s "
+        "(answer %s), TileHeap %s%ld MiB\n",
+        (unsigned long)h, (unsigned long)FP_HASH, mismatch, cave_ok ? "empty" : "NOT EMPTY",
+        !pssr_read                  ? "UNKNOWN"
+        : pssr == FP_PSSR_OFF_HEAD  ? "off"
+        : pssr == FP_PSSR_ORIG_HEAD ? "the game's own"
+                                    : "UNEXPECTED",
+        !flag_ok ? "UNKNOWN" : pssr_flag & 1 ? "PSSR, cached" : "none cached", th_ok ? "" : "UNKNOWN ",
+        (long)(th[0] >> 20));
+    const int sites_ok = cave_ok && pssr_ok && flag_ok && th_ok;
 #if ONE_DIAG
-    if (!cave_ok) {
-        out("game check: a module is already resident (cave not empty) -> refusing even in diagnostic mode\n");
+    if (!sites_ok) {
+        out("game check: a module is already resident or a site to change is not as expected -> refusing even in "
+            "diagnostic mode\n");
         return 0;
     }
     if (!fp_ok)
@@ -77,12 +113,46 @@ int one_verify_game(int pid, uintptr_t base) {
             "  The per-site guards still protect each write; the game may still crash on an unvalidated build.\n");
     else
         out("game check: the build this was made for\n");
-    return 1;
 #else
-    const int ok = fp_ok && cave_ok;
+    const int ok = fp_ok && sites_ok;
     out("game check: %s\n", ok ? "the build this was made for" : "A DIFFERENT BUILD: not touching it");
-    return ok;
+    if (!ok)
+        return 0;
 #endif
+    uintptr_t at[2 + NTH];
+    uint64_t val[2 + NTH];
+    size_t n = 0;
+    if (pssr == FP_PSSR_ORIG_HEAD && native) {
+        at[n] = base + FP_PSSR_VA;
+        val[n++] = FP_PSSR_OFF_HEAD;
+    }
+    if ((pssr_flag & 1) && native) {
+        at[n] = base + FP_PSSR_FLAG_VA;
+        val[n++] = pssr_flag & ~UINT64_C(0xff);
+    }
+    for (size_t i = 0; i < NTH && native; i++)
+        if (th[i] != th_small) {
+            at[n] = base + FP_TILEHEAP_SITES[i];
+            val[n++] = th_small;
+        }
+    if (n == 0)
+        return 1;
+    int done = set_ptrs((pid_t)pid, n, at, val) == 0;
+    for (size_t k = 0; k < n && done; k++) {
+        uint64_t now = 0;
+        done = rd((pid_t)pid, at[k], &now, 8) == 0 && now == val[k];
+    }
+    if (!done) {
+        out("game check: could not make the code changes (PSSR off, TileHeap shrink): not touching the game further. "
+            "Close it before it gets further.\n");
+        return 0;
+    }
+    if (native)
+        out("game check: PSSR off, TileHeap %ld -> %ld MiB (%zu code changes)\n", (long)(th[0] >> 20),
+            (long)(th_small >> 20), n);
+    else
+        out("game check: PSSR off (%zu code changes)\n", n);
+    return 1;
 }
 
 #if ONE_TESTER

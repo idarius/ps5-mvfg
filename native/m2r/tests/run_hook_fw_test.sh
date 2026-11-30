@@ -32,7 +32,9 @@ git -C "$REPO" show "$REF:native/m2r/reghook.c" > "$B/reghook_orig.c"
 seam "$B/reghook_orig.c" "$B/old.c"
 seam "$M2R/reghook.c" "$B/new.c"
 F="-O2 -fPIC -ffreestanding -fno-builtin -fno-stack-protector $X86_FLAGS -Wall -Wextra -Werror"
-$CC $F -I"$M2R" -Dreg_entry=old_reg_entry -Dhook2=old_hook2 -c "$B/old.c" -o "$B/old.o"
+# the original's constants that reg_shared.h no longer has (the 13.60 placement replaced them)
+$CC $F -I"$M2R" -DGAME_BIG_REQ='INT64_C(0x185c00000)' -DGAME_TOP_BLOCK='INT64_C(0x34c200000)' \
+  -Dreg_entry=old_reg_entry -Dhook2=old_hook2 -c "$B/old.c" -o "$B/old.o"
 $CC $F -I"$M2R" -Dreg_entry=new_reg_entry -Dhook2=new_hook2 -c "$B/new.c" -o "$B/new.o"
 $CC -O1 -Wall -Wextra -Werror -I"$M2R" -o "$B/t" "$HERE/hook_fw_test.c" "$B/old.o" "$B/new.o"
 echo "original reghook.c: $REF"

@@ -81,6 +81,26 @@ The module build (`build-m3b3c.sh` → `setup.sh` → `build-lsfg.sh`) links the
 the owner's local `~/drv-203/ps5vk-133r57b-dbg` if present, otherwise this repo's `driver/prebuilt`. Set `VK` to
 point at a driver you built yourself.
 
+## Firmware 13.60 (native, no backport)
+
+`native/m2r/fw_profiles.h` has a 13.60 row (`want_mod_region` = 1). With it the payload makes, with the game stopped
+at launch and only after the fingerprint check, the changes 13.60 needs (`native/one/checks.inc`); nothing has to be
+patched on disk:
+
+- **PSSR off:** the PSSR availability stub returns 0 *and* the game's cached answer (`FP_PSSR_FLAG_VA`) is cleared.
+  On 13.60 the game has already asked by the time any patch lands, so a patch-system XML alone leaves it on PSSR
+  (upscaler mode 5) and the fallback upscaler the frame generation hooks is never called.
+- **TileHeap shrink:** all 10 size immediates drop to 4700 MiB (`TILEHEAP_ORIG` - `TILEHEAP_SHRINK`, from 6236; the
+  most seen in use was 4.2 GiB; an already smaller value, such as the "GPU memory -1 GiB" patch's, is shrunk the same
+  way). The game first-fits ~13.4 of its 13.65 GiB of direct memory, so this is where the frame generation's 4
+  display buffers, module region and ~1.25 GiB pool (stacked at the top, `native/m2r/reghook.c`) come from. The game
+  allocates more after boot: leaving it 130 MiB or less stalls it at a black screen, hence `TOP_MARGIN` 256 MiB.
+- **Second registration:** the game registers its display buffers twice (three times with HDR output); the hook
+  appends ours to every registration of the same handle/set/start.
+- **No hook2:** with the early placement the second-allocator hook is not armed (`got2` = 0).
+
+Leave ps-patch-system's 40 FPS patch on and its code-cave patches off (they share the cave the payload uses).
+
 ## Rebuilding the driver
 
 `driver/` is the full driver source. Compiling it into the archives needs its own tree (Mesa build system, the PS5
