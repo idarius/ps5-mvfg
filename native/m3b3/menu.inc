@@ -264,6 +264,7 @@ static void menu_read_switches(void)
 #endif
     g_mval[MI_RCAS] = flag_on("rcas-high") ? 3 : flag_on("rcas-med") ? 2 : flag_on("rcas-low") ? 1 : 0;
     g_mval[MI_HUDBOX] = flag_on("hudalways") ? 0 : 1; /* DETECT unless /data/ps5-fg-hudalways (mvfg.inc) */
+    g_mval[MI_UIMASK] = flag_on("nouimask") ? 1 : flag_on("uimaskdebug") ? 2 : 0; /* ON unless switched off */
     g_mval[MI_STALE] = flag_on("nostale") ? 1 : 0;
     g_mval[MI_CUT] = flag_on("nocut") ? 1 : 0;
     g_mval[MI_HUDRECT] = flag_on("nohudmask") ? 1 : 0;
@@ -294,6 +295,8 @@ static void menu_write_switches(void)
     flag_set("rcas-high", g_mval[MI_RCAS] == 3);
     flag_set("hudalways", g_mval[MI_HUDBOX] == 0);
     flag_set("huddetect", g_mval[MI_HUDBOX] == 1); /* the old opt-in, kept in step for older builds */
+    flag_set("nouimask", g_mval[MI_UIMASK] == 1);    /* mvfg_poll reads both live */
+    flag_set("uimaskdebug", g_mval[MI_UIMASK] == 2);
     flag_set("nostale", g_mval[MI_STALE] == 1);
     flag_set("nocut", g_mval[MI_CUT] == 1);
     flag_set("nohudmask", g_mval[MI_HUDRECT] == 1);
@@ -1092,9 +1095,11 @@ static void menu_poll(void)
     g_menu_values_applied = v;
     menu_write_switches();
     flog("/data/ps5-worker.txt",
-         "menu: switches written (gen %d engine %d rcas %d hudbox %d stale %d cut %d hudrect %d lsfghdr %d flow %d | "
+         "menu: switches written (gen %d engine %d rcas %d hudbox %d uimask %d stale %d cut %d hudrect %d lsfghdr %d "
+         "flow %d | "
          "stats %d color %d | patches: fps %d 120hz %d noblur %d fpscounter %d gpumem %d | your XML patches on %d of %d)\n",
-         g_mval[MI_GEN], g_mval[MI_ENGINE], g_mval[MI_RCAS], g_mval[MI_HUDBOX], g_mval[MI_STALE], g_mval[MI_CUT],
+         g_mval[MI_GEN], g_mval[MI_ENGINE], g_mval[MI_RCAS], g_mval[MI_HUDBOX], g_mval[MI_UIMASK], g_mval[MI_STALE],
+         g_mval[MI_CUT],
          g_mval[MI_HUDRECT], g_mval[MI_LSFGHDR], g_mval[MI_FLOW], g_pval[PI_STATS], g_pval[PI_COLOR], g_pval[PI_FPS],
          g_pval[PI_120HZ], g_pval[PI_BLUR], g_pval[PI_FPSCOUNTER], g_pval[PI_GPUMEM], mx_count_on(), g_mx_n);
 }
